@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+    <meta charset="UTF-8">
+    <!--
+        Content-Security-Policy: η σελίδα επιτρέπεται να φορτώνει ΜΟΝΟ τα δικά της αρχεία
+        και να μη μιλάει με κανέναν άλλο server (connect-src 'self'). Ακόμα κι αν κάτι
+        πήγαινε στραβά, τα δεδομένα δεν μπορούν να σταλούν κάπου αλλού.
+    -->
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
+    <meta name="referrer" content="no-referrer">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+
+    <!-- Για το iPhone: να ανοίγει σαν εφαρμογή από την οθόνη Αφετηρίας -->
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="Depot Πεδίο">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="theme-color" content="#1e3a5f">
+    <link rel="icon" href="icons/icon-192.png">
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+    <link rel="manifest" href="manifest.webmanifest">
+
+    <title>Depot Πεδίο</title>
+    <link rel="stylesheet" href="style.css">
+    <script type="module" src="app.js"></script>
+</head>
+<body>
+<main id="app" class="page">
+    <p class="muted">Φόρτωση…</p>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<nav class="tabs">
+    <a href="#/" data-tab="units"><span class="tab-icon">📋</span>Μονάδες</a>
+    <a href="#/export" data-tab="export"><span class="tab-icon">📤</span>Εξαγωγή<b id="pending-badge" class="tab-badge" hidden></b></a>
+    <a href="#/package" data-tab="package"><span class="tab-icon">📦</span>Πακέτο</a>
+</nav>
+</body>
+</html>
