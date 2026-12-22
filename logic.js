@@ -51,10 +51,120 @@ export function validatePackage(pkg) {
   return null;
 }
 
+// ---------------------------------------------------------------- μονάδες (του πακέτου + νέες)
+
+/**
+ * Μια ενέργεια ανήκει στη μονάδα αν ταιριάζει το id Η ο κωδικός. Ο κωδικός χρειάζεται για
+ * τις νέες μονάδες: όταν φτάσει νέο πακέτο, η μονάδα έχει πια κανονικό id από το laptop.
+ */
+export function sameUnit(action, unit) {
+  return action.unitId === unit.id
+    || (Boolean(action.unitCode) && matchKey(action.unitCode) === matchKey(unit.code));
+}
+
+/** Οι μονάδες του πακέτου ΚΑΙ όσες έφτιαξες στο κινητό (αν δεν ήρθαν ήδη με νέο πακέτο). */
+export function allUnits(pkg, actions) {
+  const known = new Set(pkg.units.map((u) => matchKey(u.code)));
+  const created = actions
+    .filter((a) => a.kind === 'NEW_UNIT' && !known.has(matchKey(a.unitCode)))
+    .map((a) => newUnitFrom(pkg, a));
+  return [...pkg.units, ...created];
+}
+
+function newUnitFrom(pkg, action) {
+  const type = (pkg.unitTypes ?? []).find((t) => t.code === action.unitType);
+  const facility = pkg.facilities.find((f) => f.id === action.facilityId);
+  return {
+    id: action.unitId,
+    code: action.unitCode,
+    type: action.unitType,
+    typeLabel: type?.label ?? action.unitType,
+    icon: type?.icon ?? '▢',
+    facilityId: action.facilityId,
+    facility: facility?.name ?? '',
+    location: null,
+    sizeType: null,
+    sizeDescription: null,
+    allowed: type?.allowed ?? [],
+    missing: type?.expected ?? [],
+    installed: [],
+    isNew: true,
+  };
+}
+
+// ---------------------------------------------------------------- ISO 6346 (όπως το ContainerNumber του laptop)
+
+const ISO_SHAPE = /^[A-Z]{3}[UJZ][0-9]{7}$/;
+
+/** A=10, B=12 (όχι 11), ..., K=21, L=23 (όχι 22)...: πηδάμε τα πολλαπλάσια του 11. */
+const LETTER_VALUES = (() => {
+  const values = {};
+  let value = 10;
+  for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    if (value % 11 === 0) {
+      value++;
+    }
+    values[letter] = value++;
+  }
+  return values;
+})();
+
+/** Το ψηφίο ελέγχου για τους 10 πρώτους χαρακτήρες ("CSQU305438" -> 3). */
+export function isoCheckDigit(first10) {
+  let sum = 0;
+  for (let i = 0; i < 10; i++) {
+    const c = first10[i];
+    const value = c >= '0' && c <= '9' ? Number(c) : LETTER_VALUES[c];
+    sum += value * 2 ** i;
+  }
+  const remainder = sum % 11;
+  return remainder === 10 ? 0 : remainder;
+}
+
+const NEW_UNIT_CODE = /^[A-Z0-9-]{3,30}$/;
+
+/**
+ * Έλεγχος κωδικού για νέα μονάδα. Επιστρέφει { status, ... }:
+ *   empty     : δεν γράφτηκε τίποτα
+ *   greek     : έχει ελληνικά γράμματα (μοιάζουν με λατινικά, αλλά δεν είναι)
+ *   invalid   : άλλοι χαρακτήρες ή λάθος μήκος
+ *   exists    : υπάρχει ήδη (unit) -> άνοιξέ τη
+ *   ok        : μορφή ISO με σωστό ψηφίο ελέγχου
+ *   badDigit  : μορφή ISO, λάθος ψηφίο ελέγχου (expected) -> μάλλον λάθος ανάγνωση
+ *   notIso    : άλλη μορφή (π.χ. οικίσκος με δικό του κωδικό): δεν ελέγχεται
+ */
+export function newUnitCheck(pkg, actions, typed) {
+  const code = matchKey(typed);
+  if (!code) {
+    return { status: 'empty', code };
+  }
+  if (/[Α-Ωα-ωΆ-Ώά-ώ]/.test(code)) {
+    return { status: 'greek', code };
+  }
+  if (!NEW_UNIT_CODE.test(code)) {
+    return { status: 'invalid', code };
+  }
+  const existing = allUnits(pkg, actions).find((u) => matchKey(u.code) === code);
+  if (existing) {
+    return { status: 'exists', code, unit: existing };
+  }
+  const iso = code.replaceAll('-', '');
+  if (!ISO_SHAPE.test(iso)) {
+    return { status: 'notIso', code };
+  }
+  const expected = isoCheckDigit(iso.slice(0, 10));
+  return expected === Number(iso[10]) ? { status: 'ok', code } : { status: 'badDigit', code, expected };
+}
+
+/** Αρνητικό id για νέα μονάδα: δεν μπερδεύεται ποτέ με τα id του laptop (θετικά). */
+export function newLocalUnitId(now = Date.now(), random = Math.random()) {
+  return -(now * 1000 + Math.floor(random * 1000));
+}
+
 // ---------------------------------------------------------------- εξοπλισμός μιας μονάδας
 
 function installsOn(unit, actions) {
-  return actions.filter((a) => a.kind === 'INSTALL' && a.unitId === unit.id);
+  return actions.filter((a) => a.kind === 'INSTALL' && sameUnit(a, unit));
 }
 
 /** Ό,τι έχει η μονάδα: από το πακέτο + ό,τι τοποθέτησες στο κινητό (pending). */
@@ -70,10 +180,29 @@ export function installedNow(unit, actions) {
   return [...fromPackage, ...fromPhone];
 }
 
-/** Τι λείπει ΤΩΡΑ: ό,τι έλειπε στο πακέτο μείον ό,τι τοποθέτησες στο κινητό. */
+/**
+ * Τι λείπει ΤΩΡΑ: ό,τι έλειπε στο πακέτο μείον ό,τι τοποθέτησες στο κινητό.
+ * Μετράει ΚΟΜΜΑΤΙΑ: ένα SP2086S χωρίς κλιματιστικά έχει ['AIR_CONDITIONER', 'AIR_CONDITIONER'],
+ * και μετά από μία τοποθέτηση μένει ένα.
+ */
 export function missingNow(unit, actions) {
-  const added = new Set(installsOn(unit, actions).map((a) => a.equipmentType));
-  return (unit.missing ?? []).filter((type) => !added.has(type));
+  const remaining = [...(unit.missing ?? [])];
+  for (const added of installedNow(unit, actions).filter((e) => e.pending)) {
+    const index = remaining.indexOf(added.type);
+    if (index >= 0) {
+      remaining.splice(index, 1);
+    }
+  }
+  return remaining;
+}
+
+/** ['A', 'A', 'B'] -> [['A', 2], ['B', 1]]: για «Κλιματιστικό ×2». */
+export function countEach(list) {
+  const counts = new Map();
+  for (const item of list) {
+    counts.set(item, (counts.get(item) ?? 0) + 1);
+  }
+  return [...counts.entries()];
 }
 
 /** Αριθμοί που χρησιμοποίησες ήδη στο κινητό: δεν ξαναπροτείνονται. */
@@ -85,14 +214,26 @@ function typeInfo(pkg, code) {
   return (pkg.equipmentTypes ?? []).find((t) => t.code === code);
 }
 
-/** Χωράει άλλο ένα αυτού του είδους; (π.χ. μόνο ΕΝΑ κλιματιστικό ανά οικίσκο) */
+/**
+ * Μέχρι πόσα χωράει η μονάδα. Πρώτα το όριο της ΜΟΝΑΔΑΣ από το πακέτο (με τους κανόνες
+ * τύπου: SP2086S = 2 κλιματιστικά), αλλιώς το γενικό του είδους. 0 στο είδος = χωρίς όριο.
+ */
+export function maxFor(pkg, unit, type) {
+  if (unit.limits && type in unit.limits) {
+    return unit.limits[type];
+  }
+  const max = typeInfo(pkg, type)?.maxPerUnit;
+  return max ? max : null;
+}
+
+/** Χωράει άλλο ένα αυτού του είδους; */
 function isFull(pkg, unit, type, actions) {
-  const info = typeInfo(pkg, type);
-  if (!info || !info.maxPerUnit) {
-    return false; // 0 = χωρίς όριο (έπιπλα, πόδια)
+  const max = maxFor(pkg, unit, type);
+  if (max == null) {
+    return false; // χωρίς όριο (έπιπλα, πόδια)
   }
   const count = installedNow(unit, actions).filter((e) => e.type === type).length;
-  return count >= info.maxPerUnit;
+  return count >= max;
 }
 
 function available(pkg, unit, actions) {
@@ -185,7 +326,7 @@ function checkFits(pkg, unit, item, actions) {
 /** Αναζήτηση: κωδικός (και μόνο ψηφία), θέση, κωδικός τύπου. Φίλτρα: depot, «λείπει κάτι». */
 export function searchUnits(pkg, actions, { query = '', facilityId = null, onlyMissing = false } = {}) {
   const key = matchKey(query);
-  return pkg.units
+  return allUnits(pkg, actions)
     .filter((u) => facilityId == null || u.facilityId === facilityId)
     .filter((u) => !onlyMissing || missingNow(u, actions).length > 0)
     .filter((u) => !key
@@ -195,12 +336,12 @@ export function searchUnits(pkg, actions, { query = '', facilityId = null, onlyM
     .sort((a, b) => a.code.localeCompare(b.code));
 }
 
-export function pendingFor(unitId, actions) {
-  return actions.filter((a) => a.unitId === unitId);
+export function pendingFor(unit, actions) {
+  return actions.filter((a) => sameUnit(a, unit));
 }
 
 export function countByKind(actions) {
-  const counts = { PHOTO: 0, INSTALL: 0, NOTE: 0 };
+  const counts = { PHOTO: 0, INSTALL: 0, NOTE: 0, NEW_UNIT: 0 };
   for (const a of actions) {
     counts[a.kind] = (counts[a.kind] ?? 0) + 1;
   }
@@ -212,7 +353,9 @@ export function countByKind(actions) {
 /** Το αρχείο για το laptop. Όλες οι ενέργειες (και όσες στάλθηκαν ξανά: το laptop τις παραλείπει). */
 export function buildExport(actions, pkg, nowIso) {
   const fields = ['id', 'kind', 'unitId', 'unitCode', 'equipmentType', 'serial', 'caption',
-    'fileName', 'contentType', 'data', 'text', 'at'];
+    'fileName', 'contentType', 'data', 'text', 'at', 'unitType', 'facilityId'];
+  // Νέα μονάδα: το id της είναι μόνο του κινητού (αρνητικό). Το laptop τη βρίσκει από τον κωδικό.
+  const keep = (a, f) => a[f] != null && !(f === 'unitId' && a[f] < 0);
   return {
     format: EXPORT_FORMAT,
     version: EXPORT_VERSION,
@@ -220,7 +363,7 @@ export function buildExport(actions, pkg, nowIso) {
     packageGeneratedAt: pkg?.generatedAt ?? null,
     actions: [...actions]
       .sort((a, b) => a.at.localeCompare(b.at))
-      .map((a) => Object.fromEntries(fields.filter((f) => a[f] != null).map((f) => [f, a[f]]))),
+      .map((a) => Object.fromEntries(fields.filter((f) => keep(a, f)).map((f) => [f, a[f]]))),
   };
 }
 

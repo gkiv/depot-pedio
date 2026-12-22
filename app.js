@@ -6,6 +6,7 @@
 //  Τρεις οθόνες, με «διεύθυνση» μετά το # (δεν χρειάζεται server):
 //    #/            λίστα μονάδων
 //    #/unit/42     μία μονάδα: φωτογραφίες, εξοπλισμός, σημείωση
+//    #/new         νέα μονάδα (είναι στην αυλή αλλά όχι στη λίστα)
 //    #/export      εξαγωγή προς το laptop
 //    #/package     φόρτωση πακέτου, ρυθμίσεις
 //
@@ -16,12 +17,12 @@
 
 import * as db from './db.js';
 import {
-  buildExport, countByKind, escapeHtml as h, exportFileName, fitWithin, installedNow, matchKey,
-  missingNow, newId, oldestPendingHours, pendingFor, resolveSerial, searchUnits, shortDateTime,
-  suggestions, validatePackage,
+  allUnits, buildExport, countByKind, countEach, escapeHtml as h, exportFileName, fitWithin, installedNow, matchKey,
+  missingNow, newId, newLocalUnitId, newUnitCheck, oldestPendingHours, pendingFor, resolveSerial, searchUnits,
+  shortDateTime, suggestions, validatePackage,
 } from './logic.js';
 
-const APP_VERSION = '0.8.0';
+const APP_VERSION = '0.8.2';
 const PHOTO_MAX_SIDE = 1600;   // pixels: αρκετό για να διαβάζεται μια ετικέτα
 const PHOTO_QUALITY = 0.8;     // JPEG: ~300-500 KB ανά φωτογραφία
 const LIST_LIMIT = 150;        // πόσες μονάδες δείχνουμε μαζί (για ταχύτητα)
@@ -30,6 +31,8 @@ const state = {
   pkg: null,
   actions: [],
   filter: { query: '', facilityId: null, onlyMissing: false },
+  newUnitCode: '',          // ό,τι είχες γράψει στην αναζήτηση, για τη «Νέα μονάδα»
+  lastFacilityId: null,     // το depot της τελευταίας νέας μονάδας
   persisted: null,
   busy: false,
 };
@@ -100,6 +103,8 @@ function render() {
     renderPackagePage();
   } else if (page === 'unit') {
     renderUnitPage(Number(id));
+  } else if (page === 'new') {
+    renderNewUnitPage();
   } else if (page === 'export') {
     renderExportPage();
   } else if (page === 'package') {
@@ -111,7 +116,7 @@ function render() {
 }
 
 function updateTabs(page) {
-  const current = page === 'unit' ? 'units' : page;
+  const current = page === 'unit' || page === 'new' ? 'units' : page;
   for (const tab of document.querySelectorAll('[data-tab]')) {
     tab.classList.toggle('active', tab.dataset.tab === current);
   }
@@ -134,6 +139,7 @@ function renderUnitsPage() {
     ${warnings()}
     <input id="q" class="search" type="search" placeholder="Κωδικός ή τελευταία ψηφία"
            autocomplete="off" autocapitalize="characters" spellcheck="false" value="${h(state.filter.query)}">
+    <button type="button" class="btn btn-small btn-new" data-action="new-unit">➕ Νέα μονάδα (δεν είναι στη λίστα)</button>
     <div class="chips">
       <button type="button" class="chip ${state.filter.facilityId == null ? 'active' : ''}" data-facility="">Όλα</button>
       ${pkg.facilities.map((f) => `
@@ -156,13 +162,16 @@ function renderUnitList() {
   }
   const units = searchUnits(state.pkg, state.actions, state.filter);
   if (units.length === 0) {
-    list.innerHTML = '<li class="empty">Καμία μονάδα.</li>';
+    const typed = matchKey(state.filter.query);
+    list.innerHTML = '<li class="empty">Καμία μονάδα.</li>'
+      + (typed.length >= 3 ? `<li><button type="button" class="btn btn-primary btn-big" data-action="new-unit">
+          ➕ Νέα μονάδα «${h(typed)}»</button></li>` : '');
     return;
   }
   const label = typeLabels();
   list.innerHTML = units.slice(0, LIST_LIMIT).map((u) => {
     const missing = missingNow(u, state.actions);
-    const pending = pendingFor(u.id, state.actions).filter((a) => !a.exportedAt).length;
+    const pending = pendingFor(u, state.actions).filter((a) => !a.exportedAt).length;
     return `
       <li><a class="row" href="#/unit/${u.id}">
         <span class="row-icon">${h(u.icon)}</span>
@@ -171,7 +180,8 @@ function renderUnitList() {
           <span class="row-sub">${h([u.facility, u.location, u.sizeType].filter(Boolean).join(' · '))}</span>
         </span>
         <span class="row-badges">
-          ${missing.map((t) => `<span class="badge badge-warn">${h(label[t] ?? t)}</span>`).join('')}
+          ${u.isNew ? '<span class="badge badge-info">➕ νέα</span>' : ''}
+          ${countEach(missing).map(([t, n]) => `<span class="badge badge-warn">${h(label[t] ?? t)}${n > 1 ? ' ×' + n : ''}</span>`).join('')}
           ${pending ? `<span class="badge badge-info">⏳ ${pending}</span>` : ''}
         </span>
       </a></li>`;
@@ -206,7 +216,7 @@ function typeLabels() {
 // ================================================================ οθόνη: μία μονάδα
 
 function findUnit(id) {
-  return state.pkg.units.find((u) => u.id === id);
+  return allUnits(state.pkg, state.actions).find((u) => u.id === id);
 }
 
 function renderUnitPage(id) {
@@ -219,7 +229,7 @@ function renderUnitPage(id) {
   const label = typeLabels();
   const missing = missingNow(unit, state.actions);
   const installed = installedNow(unit, state.actions);
-  const pending = pendingFor(unit.id, state.actions);
+  const pending = pendingFor(unit, state.actions);
   const photos = pending.filter((a) => a.kind === 'PHOTO');
 
   app.innerHTML = `
@@ -227,8 +237,9 @@ function renderUnitPage(id) {
     <header class="unit-head">
       <h1>${h(unit.icon)} ${h(unit.code)}</h1>
       <p class="muted">${h([unit.typeLabel, unit.facility, unit.location, unit.sizeType].filter(Boolean).join(' · '))}</p>
+      ${unit.isNew ? '<p><span class="badge badge-info">➕ Νέα: θα δημιουργηθεί στο laptop με την Εισαγωγή</span></p>' : ''}
       <p>${missing.length
-        ? missing.map((t) => `<span class="badge badge-warn">Λείπει: ${h(label[t] ?? t)}</span>`).join(' ')
+        ? countEach(missing).map(([t, n]) => `<span class="badge badge-warn">Λείπει: ${h(label[t] ?? t)}${n > 1 ? ' ×' + n : ''}</span>`).join(' ')
         : '<span class="badge badge-ok">✓ Πλήρης εξοπλισμός</span>'}</p>
     </header>
 
@@ -285,7 +296,8 @@ function renderUnitPage(id) {
 function pendingLine(action, label) {
   const what = action.kind === 'PHOTO' ? '📷 Φωτογραφία' + (action.caption ? ': ' + action.caption : '')
     : action.kind === 'INSTALL' ? '🔧 ' + (label[action.equipmentType] ?? 'Εξοπλισμός') + ' ' + action.serial
-      : '📝 ' + action.text;
+      : action.kind === 'NEW_UNIT' ? '➕ Νέα μονάδα'
+        : '📝 ' + action.text;
   const tail = action.exportedAt
     ? '<span class="badge badge-ok">εξήχθη</span>'
     : `<button type="button" class="btn btn-small" data-undo="${h(action.id)}">Αναίρεση</button>`;
@@ -319,7 +331,7 @@ function updateInstallPanel(unit) {
     elsewhere: `<p class="warn">Είναι πάνω στη ${h(result.unitCode)}. Βγάλ' το πρώτα από εκεί (στο laptop).</p>`,
     here: '<p class="ok">Είναι ήδη σε αυτή τη μονάδα.</p>',
     notAllowed: `<p class="warn">${itemText}: δεν μπαίνει σε ${h(unit.typeLabel)}.</p>`,
-    full: `<p class="warn">Η μονάδα έχει ήδη ${h(label[item?.type] ?? '')}. Αν αλλάζει, κάν' το στο laptop.</p>`,
+    full: `<p class="warn">Η μονάδα έχει ήδη ${h(label[item?.type] ?? '')}${(unit.limits?.[item?.type] ?? 1) > 1 ? ' (' + unit.limits[item.type] + ' από ' + unit.limits[item.type] + ')' : ''}. Αν αλλάζει, κάν' το στο laptop.</p>`,
   };
   statusBox.innerHTML = messages[result.status] ?? '';
 
@@ -328,6 +340,93 @@ function updateInstallPanel(unit) {
     <button type="button" class="suggestion" data-suggest="${h(s.serial)}">
       <strong>${h(s.serial)}</strong> <span class="muted">${h(label[s.type] ?? s.typeLabel)} · ${h(s.facility ?? '')}</span>
     </button>`).join('');
+}
+
+// ================================================================ οθόνη: νέα μονάδα
+
+function renderNewUnitPage() {
+  const { pkg } = state;
+  if (!pkg.unitTypes?.length) {
+    app.innerHTML = `<a class="back" href="#/">← Μονάδες</a>
+      <div class="alert alert-warn">Για νέες μονάδες χρειάζεται νεότερο πακέτο. Στο laptop: 📱 Κινητό → Κατέβασε πακέτο,
+        και φόρτωσέ το εδώ (📦 Πακέτο).</div>`;
+    return;
+  }
+  const facilityId = state.lastFacilityId ?? state.filter.facilityId ?? pkg.facilities[0]?.id;
+  app.innerHTML = `
+    <a class="back" href="#/">← Μονάδες</a>
+    <header class="unit-head">
+      <h1>➕ Νέα μονάδα</h1>
+      <p class="hint">Είναι στην αυλή αλλά όχι στη λίστα (π.χ. γύρισε από ενοικίαση και δεν φαίνεται ακόμα στο σύστημα).
+        Θα δημιουργηθεί στο laptop με την Εισαγωγή.</p>
+    </header>
+    <section class="card">
+      <label for="new-code">Κωδικός, όπως στην πόρτα</label>
+      <input id="new-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
+             maxlength="40" placeholder="π.χ. TSTU1234565" value="${h(state.newUnitCode)}">
+      <div id="new-code-status"></div>
+
+      <label>Είδος</label>
+      <div class="choices">
+        ${pkg.unitTypes.map((t) => `
+          <label class="choice"><input type="radio" name="new-type" value="${h(t.code)}">
+            <span>${h(t.icon)} ${h(t.label)}</span></label>`).join('')}
+      </div>
+
+      <label for="new-facility">Depot</label>
+      <select id="new-facility">
+        ${pkg.facilities.map((f) => `<option value="${f.id}" ${f.id === facilityId ? 'selected' : ''}>${h(f.name)}</option>`).join('')}
+      </select>
+
+      <button type="button" class="btn btn-primary btn-big" data-action="create-unit">➕ Δημιουργία</button>
+    </section>`;
+  updateNewUnitStatus();
+}
+
+/** Ο έλεγχος του κωδικού όσο γράφεις (ψηφίο ελέγχου ISO, αν υπάρχει ήδη). */
+function updateNewUnitStatus() {
+  const box = document.getElementById('new-code-status');
+  if (!box) {
+    return null;
+  }
+  const result = newUnitCheck(state.pkg, state.actions, document.getElementById('new-code').value);
+  const messages = {
+    empty: '<p class="hint">Γράψε ολόκληρο τον κωδικό.</p>',
+    greek: '<p class="warn">Έχει ελληνικά γράμματα. Γράψε με λατινικό πληκτρολόγιο.</p>',
+    invalid: '<p class="warn">Μόνο λατινικά γράμματα, ψηφία και παύλα (3 έως 30).</p>',
+    exists: `<p class="ok">Υπάρχει ήδη: <a href="#/unit/${result.unit?.id}">άνοιξέ τη →</a></p>`,
+    ok: '<p class="ok">✓ Σωστό ψηφίο ελέγχου.</p>',
+    badDigit: `<p class="warn">⚠ Το ψηφίο ελέγχου δεν ταιριάζει (θα ήταν ${result.expected}).
+                Ξαναδιάβασε τον κωδικό στην πόρτα: μάλλον ένα ψηφίο διαβάστηκε λάθος.</p>`,
+    notIso: '<p class="hint">Δεν έχει μορφή container (4 γράμματα + 7 ψηφία), οπότε δεν ελέγχεται. Αν είναι σωστός, προχώρα.</p>',
+  };
+  box.innerHTML = messages[result.status] ?? '';
+  return result;
+}
+
+async function createUnit() {
+  const result = updateNewUnitStatus();
+  if (!result || !['ok', 'badDigit', 'notIso'].includes(result.status)) {
+    toast(result?.status === 'exists' ? 'Η μονάδα υπάρχει ήδη.' : 'Διόρθωσε πρώτα τον κωδικό.');
+    return;
+  }
+  const type = document.querySelector('input[name="new-type"]:checked')?.value;
+  if (!type) {
+    toast('Διάλεξε είδος (ψυγείο, οικίσκος, dry).');
+    return;
+  }
+  if (result.status === 'badDigit'
+    && !confirm('Ο κωδικός ' + result.code + ' δεν περνάει τον έλεγχο ISO.\n\nΤον ξαναδιάβασες στην πόρτα και είναι σωστός;')) {
+    return;
+  }
+  const facilityId = Number(document.getElementById('new-facility').value);
+  const localId = newLocalUnitId();
+  await addAction({ id: localId, code: result.code }, { kind: 'NEW_UNIT', unitType: type, facilityId });
+  state.lastFacilityId = facilityId;
+  state.newUnitCode = '';
+  state.filter.query = '';
+  toast('➕ ' + result.code + ': τώρα φωτογραφίες, εξοπλισμός, σημειώσεις.');
+  location.hash = '#/unit/' + localId;
 }
 
 // ================================================================ οθόνη: εξαγωγή
@@ -343,7 +442,7 @@ function renderExportPage() {
     <header class="bar"><h1>Εξαγωγή</h1></header>
     <section class="card">
       <p class="big">${waiting.length} νέες ενέργειες</p>
-      <p class="muted">📷 ${counts.PHOTO} · 🔧 ${counts.INSTALL} · 📝 ${counts.NOTE}
+      <p class="muted">${counts.NEW_UNIT ? '➕ ' + counts.NEW_UNIT + ' · ' : ''}📷 ${counts.PHOTO} · 🔧 ${counts.INSTALL} · 📝 ${counts.NOTE}
         ${exported.length ? ` · και ${exported.length} που έχουν ήδη εξαχθεί` : ''}</p>
       <button type="button" class="btn btn-primary btn-big" data-action="export" ${state.actions.length ? '' : 'disabled'}>
         📤 Εξαγωγή αρχείου (${size})</button>
@@ -506,11 +605,22 @@ async function undo(actionId) {
   if (!action || action.exportedAt) {
     return;
   }
+  if (action.kind === 'NEW_UNIT') {
+    const unit = findUnit(action.unitId);
+    const others = unit ? pendingFor(unit, state.actions).filter((a) => a.id !== actionId) : [];
+    if (others.length > 0) {
+      toast('Σβήσε πρώτα τις άλλες ενέργειες αυτής της μονάδας (' + others.length + ').', 5000);
+      return;
+    }
+  }
   if (!confirm('Να σβηστεί αυτή η ενέργεια από το κινητό;')) {
     return;
   }
   await db.deleteAction(actionId);
   state.actions = state.actions.filter((a) => a.id !== actionId);
+  if (action.kind === 'NEW_UNIT') {
+    location.hash = '#/';
+  }
   render();
 }
 
@@ -614,6 +724,11 @@ function onClick(event) {
     guard(() => installAsTyped(unitId));
   } else if (target.dataset.action === 'save-note') {
     guard(() => saveNote(unitId));
+  } else if (target.dataset.action === 'new-unit') {
+    state.newUnitCode = state.filter.query;
+    location.hash = '#/new';
+  } else if (target.dataset.action === 'create-unit') {
+    guard(createUnit);
   } else if (target.dataset.action === 'export') {
     guard(exportActions);
   } else if (target.dataset.action === 'clear') {
@@ -627,6 +742,9 @@ function onInput(event) {
     renderUnitList();
   } else if (event.target.id === 'serial') {
     updateInstallPanel(findUnit(Number(event.target.dataset.unit)));
+  } else if (event.target.id === 'new-code') {
+    state.newUnitCode = event.target.value;
+    updateNewUnitStatus();
   }
 }
 
