@@ -393,7 +393,7 @@ export function countByKind(actions) {
 /** Το αρχείο για το laptop. Όλες οι ενέργειες (και όσες στάλθηκαν ξανά: το laptop τις παραλείπει). */
 export function buildExport(actions, pkg, nowIso) {
   const fields = ['id', 'kind', 'unitId', 'unitCode', 'equipmentType', 'serial', 'caption',
-    'fileName', 'contentType', 'data', 'text', 'at', 'unitType', 'facilityId', 'inspection'];
+    'fileName', 'contentType', 'data', 'text', 'at', 'unitType', 'facilityId', 'inspection', 'category'];
   // Νέα μονάδα: το id της είναι μόνο του κινητού (αρνητικό). Το laptop τη βρίσκει από τον κωδικό.
   const keep = (a, f) => a[f] != null && !(f === 'unitId' && a[f] < 0);
   return {

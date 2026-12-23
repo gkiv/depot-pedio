@@ -316,3 +316,6 @@ select {
 .badge-check { color: #4a2a75; background: #f1eafb; }
 .card-check { border-left: 4px solid #6b3fa0; }
 .chip-check.active { background: #6b3fa0; border-color: #6b3fa0; color: #fff; }
+
+/* v0.17: φωτογραφίες καθαρισμού */
+.chip-clean.active { background: #2a7a6f; border-color: #2a7a6f; color: #fff; }

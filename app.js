@@ -24,7 +24,7 @@ import {
   shortDateTime, suggestedStatus, suggestions, UNIT_STATUSES, validatePackage,
 } from './logic.js';
 
-const APP_VERSION = '0.15.0';
+const APP_VERSION = '0.17.0';
 const PHOTO_MAX_SIDE = 1600;   // pixels: αρκετό για να διαβάζεται μια ετικέτα
 const PHOTO_QUALITY = 0.8;     // JPEG: ~300-500 KB ανά φωτογραφία
 const LIST_LIMIT = 150;        // πόσες μονάδες δείχνουμε μαζί (για ταχύτητα)
@@ -36,6 +36,7 @@ const state = {
   newUnitCode: '',          // ό,τι είχες γράψει στην αναζήτηση, για τη «Νέα μονάδα»
   lastFacilityId: null,     // το depot της τελευταίας νέας μονάδας
   check: null,              // ο έλεγχος που γράφεις τώρα (σώζεται και στο κινητό, μήπως κλείσει η εφαρμογή)
+  photoCategory: 'GENERAL', // v0.17: πού πάνε οι φωτογραφίες μονάδας: GENERAL (γενικές) ή CLEANING (καθαρισμού)
   persisted: null,
   busy: false,
 };
@@ -301,17 +302,24 @@ function renderUnitPage(id) {
 
     <section class="card">
       <h2>📷 Φωτογραφίες μονάδας</h2>
-      <p class="hint">Πώς είναι φτιαγμένη (διάταξη, πόρτα, ετικέτες). Για ζημιές: 📋 Έλεγχος.</p>
-      <input id="caption" type="text" maxlength="200" placeholder="Λεζάντα (προαιρετικά), π.χ. «πόρτα»">
+      <div class="chips" role="group" aria-label="Πού πάνε οι φωτογραφίες">
+        <button type="button" class="chip ${state.photoCategory === 'GENERAL' ? 'active' : ''}" data-photo-category="GENERAL">📷 Γενικές</button>
+        <button type="button" class="chip chip-clean ${state.photoCategory === 'CLEANING' ? 'active' : ''}" data-photo-category="CLEANING">🧽 Καθαρισμού</button>
+      </div>
+      <p class="hint">${state.photoCategory === 'CLEANING'
+        ? 'Τι θέλει καθάρισμα: πάνε στον καθαριστή μαζί με την εντολή καθαρισμού.'
+        : 'Πώς είναι φτιαγμένη (διάταξη, πόρτα, ετικέτες).'} Για ζημιές: 📋 Έλεγχος.</p>
+      <input id="caption" type="text" maxlength="200"
+             placeholder="${state.photoCategory === 'CLEANING' ? 'Λεζάντα (προαιρετικά), π.χ. «πάτωμα»' : 'Λεζάντα (προαιρετικά), π.χ. «πόρτα»'}">
       <label class="btn btn-primary btn-big">
-        📷 Τράβηξε / διάλεξε
+        ${state.photoCategory === 'CLEANING' ? '🧽 Τράβηξε / διάλεξε (καθαρισμού)' : '📷 Τράβηξε / διάλεξε'}
         <input id="photo-input" class="visually-hidden" type="file" accept="image/*" multiple>
       </label>
       <div class="thumbs">
         ${photos.map((p) => `
           <figure class="thumb">
             <img src="${h(p.data)}" alt="${h(p.caption ?? 'φωτογραφία')}">
-            <figcaption>${h(p.caption ?? '')}</figcaption>
+            <figcaption>${p.category === 'CLEANING' ? '🧽 ' : ''}${h(p.caption ?? '')}</figcaption>
           </figure>`).join('')}
       </div>
     </section>
@@ -351,7 +359,8 @@ function renderUnitPage(id) {
 }
 
 function pendingLine(action, label) {
-  const what = action.kind === 'PHOTO' ? '📷 Φωτογραφία' + (action.caption ? ': ' + action.caption : '')
+  const what = action.kind === 'PHOTO'
+    ? (action.category === 'CLEANING' ? '🧽 Φωτογραφία καθαρισμού' : '📷 Φωτογραφία') + (action.caption ? ': ' + action.caption : '')
     : action.kind === 'INSTALL' ? '🔧 ' + (label[action.equipmentType] ?? 'Εξοπλισμός') + ' ' + action.serial
       : action.kind === 'NEW_UNIT' ? '➕ Νέα μονάδα'
         : action.kind === 'INSPECTION' ? '📋 ' + inspectionSummary(action.inspection)
@@ -802,6 +811,7 @@ async function addPhotos(unitId, files) {
     const data = await shrinkPhoto(file);
     await addAction(unit, {
       kind: 'PHOTO',
+      category: state.photoCategory,
       caption,
       fileName: (file.name || 'photo').replace(/\.[^.]*$/, '') + '.jpg',
       contentType: 'image/jpeg',
@@ -809,7 +819,7 @@ async function addPhotos(unitId, files) {
     });
     saved++;
   }
-  toast('📷 Σώθηκαν ' + saved + '.');
+  toast((state.photoCategory === 'CLEANING' ? '🧽' : '📷') + ' Σώθηκαν ' + saved + '.');
   render(); // όλη η οθόνη + ο μετρητής στην καρτέλα «Εξαγωγή»
 }
 
@@ -953,6 +963,9 @@ function onClick(event) {
   } else if ('missing' in target.dataset) {
     state.filter.onlyMissing = !state.filter.onlyMissing;
     renderUnitsPage();
+  } else if (target.dataset.photoCategory) {
+    state.photoCategory = target.dataset.photoCategory === 'CLEANING' ? 'CLEANING' : 'GENERAL';
+    render();
   } else if ('checks' in target.dataset) {
     state.filter.onlyChecks = !state.filter.onlyChecks;
     renderUnitsPage();
