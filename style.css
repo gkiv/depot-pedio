@@ -287,3 +287,32 @@ select {
   color: var(--text);
   margin: .3rem 0 .8rem;
 }
+
+/* ---------------------------------------------------------------- έλεγχος / ζημιές (v0.9) */
+
+.damage { border-top: 1px solid var(--line); padding-top: .7rem; margin-top: .7rem; }
+.damage:first-of-type { border-top: 0; margin-top: 0; padding-top: 0; }
+.damage-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: .3rem; }
+
+.thumb { position: relative; }
+.thumb-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(23, 32, 43, .75);
+  color: #fff;
+  font-size: 1.1rem;
+  line-height: 30px;
+}
+
+/* Φίλτρο «κωδικός τύπου» (v0.12) */
+.select-filter { width: 100%; margin: .1rem 0 .5rem; }
+
+/* v0.15: 🔎 Προς έλεγχο */
+.badge-check { color: #4a2a75; background: #f1eafb; }
+.card-check { border-left: 4px solid #6b3fa0; }
+.chip-check.active { background: #6b3fa0; border-color: #6b3fa0; color: #fff; }

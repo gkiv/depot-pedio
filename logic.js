@@ -324,10 +324,18 @@ function checkFits(pkg, unit, item, actions) {
 // ---------------------------------------------------------------- λίστα μονάδων
 
 /** Αναζήτηση: κωδικός (και μόνο ψηφία), θέση, κωδικός τύπου. Φίλτρα: depot, «λείπει κάτι». */
-export function searchUnits(pkg, actions, { query = '', facilityId = null, onlyMissing = false } = {}) {
+/**
+ * Φίλτρα της λίστας: κείμενο, εγκατάσταση, «λείπει εξοπλισμός», είδος (CABIN…), κωδικός τύπου (SP2086S…).
+ * Όσα είναι null/κενά δεν φιλτράρουν.
+ */
+export function searchUnits(pkg, actions,
+  { query = '', facilityId = null, onlyMissing = false, unitType = null, sizeType = null, onlyChecks = false } = {}) {
   const key = matchKey(query);
   return allUnits(pkg, actions)
     .filter((u) => facilityId == null || u.facilityId === facilityId)
+    .filter((u) => !onlyChecks || openChecks(u, actions, pkg.generatedAt).length > 0)
+    .filter((u) => unitType == null || u.type === unitType)
+    .filter((u) => sizeType == null || u.sizeType === sizeType)
     .filter((u) => !onlyMissing || missingNow(u, actions).length > 0)
     .filter((u) => !key
       || matchKey(u.code).includes(key)
@@ -336,12 +344,44 @@ export function searchUnits(pkg, actions, { query = '', facilityId = null, onlyM
     .sort((a, b) => a.code.localeCompare(b.code));
 }
 
+/**
+ * Πόσες μονάδες ανά τιμή ενός πεδίου, για τα κουμπάκια-φίλτρα:
+ * countBy(units, 'sizeType') -> [['RE2086CES', 3], ['SP2086S', 12]]  (χωρίς κενές τιμές, αλφαβητικά)
+ */
+export function countBy(units, field) {
+  const counts = new Map();
+  for (const u of units) {
+    const value = u[field];
+    if (value != null && value !== '') {
+      counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+}
+
+/**
+ * v0.15: 🔎 οι ανοιχτοί έλεγχοι της μονάδας (από το πακέτο), ΕΚΤΟΣ αν πάτησες «✓ Διασταυρώθηκε»
+ * εδώ στο κινητό ΜΕΤΑ από τη δημιουργία του πακέτου. (Ένα «Διασταυρώθηκε» πιο παλιό από το πακέτο
+ * δεν κρύβει τίποτα: αν το laptop το είχε περάσει, οι έλεγχοι δεν θα ήταν στο πακέτο.)
+ * generatedAt: ώρα του laptop χωρίς ζώνη → το Date.parse τη διαβάζει ως τοπική, όπως και πρέπει.
+ */
+export function openChecks(unit, actions, generatedAt) {
+  const checks = unit.checks ?? [];
+  if (checks.length === 0) {
+    return [];
+  }
+  const since = Date.parse(generatedAt);
+  const verified = actions.some((a) => a.kind === 'VERIFY' && sameUnit(a, unit)
+    && (!Number.isFinite(since) || Date.parse(a.at) > since));
+  return verified ? [] : checks;
+}
+
 export function pendingFor(unit, actions) {
   return actions.filter((a) => sameUnit(a, unit));
 }
 
 export function countByKind(actions) {
-  const counts = { PHOTO: 0, INSTALL: 0, NOTE: 0, NEW_UNIT: 0 };
+  const counts = { PHOTO: 0, INSTALL: 0, NOTE: 0, NEW_UNIT: 0, INSPECTION: 0, VERIFY: 0 };
   for (const a of actions) {
     counts[a.kind] = (counts[a.kind] ?? 0) + 1;
   }
@@ -353,7 +393,7 @@ export function countByKind(actions) {
 /** Το αρχείο για το laptop. Όλες οι ενέργειες (και όσες στάλθηκαν ξανά: το laptop τις παραλείπει). */
 export function buildExport(actions, pkg, nowIso) {
   const fields = ['id', 'kind', 'unitId', 'unitCode', 'equipmentType', 'serial', 'caption',
-    'fileName', 'contentType', 'data', 'text', 'at', 'unitType', 'facilityId'];
+    'fileName', 'contentType', 'data', 'text', 'at', 'unitType', 'facilityId', 'inspection'];
   // Νέα μονάδα: το id της είναι μόνο του κινητού (αρνητικό). Το laptop τη βρίσκει από τον κωδικό.
   const keep = (a, f) => a[f] != null && !(f === 'unitId' && a[f] < 0);
   return {
@@ -405,4 +445,80 @@ export function shortDateTime(iso) {
 export function fitWithin(width, height, max) {
   const scale = Math.min(1, max / Math.max(width, height));
   return { width: Math.round(width * scale), height: Math.round(height * scale) };
+}
+
+// ---------------------------------------------------------------- έλεγχος / ζημιές (v0.9)
+//  Ίδιοι κωδικοί με τα enum του laptop (InspectionType, UnitStatus).
+
+export const INSPECTION_TYPES = [
+  { code: 'CHECK_IN', label: 'Επιστροφή από πελάτη' },
+  { code: 'ROUTINE', label: 'Απλός έλεγχος' },
+  { code: 'CHECK_OUT', label: 'Παράδοση σε πελάτη' },
+];
+
+export const UNIT_STATUSES = [
+  { code: 'AVAILABLE', label: 'Διαθέσιμη' },
+  { code: 'NEEDS_CLEANING', label: 'Θέλει καθάρισμα' },
+  { code: 'NEEDS_REPAIR', label: 'Θέλει επισκευή' },
+  { code: 'RENTED', label: 'Ενοικιασμένη' },
+  { code: 'OUT_OF_SERVICE', label: 'Εκτός λειτουργίας' },
+];
+
+export function newInspectionDraft(unit) {
+  return { unitId: unit.id, unitCode: unit.code, type: 'CHECK_IN', clean: false, statusAfter: 'NEEDS_CLEANING',
+    statusTouched: false, customerName: '', notes: '', damages: [], photos: [] };
+}
+
+/** Πρόταση για την «κατάσταση μετά», όσο δεν την έχεις αλλάξει εσύ. */
+export function suggestedStatus(draft) {
+  if (draft.type === 'CHECK_OUT') {
+    return 'RENTED';
+  }
+  if (draft.damages.length > 0) {
+    return 'NEEDS_REPAIR';
+  }
+  return draft.clean ? 'AVAILABLE' : 'NEEDS_CLEANING';
+}
+
+/** null = εντάξει· αλλιώς τι λείπει. */
+export function inspectionProblem(draft) {
+  if (!INSPECTION_TYPES.some((t) => t.code === draft.type)) {
+    return 'Διάλεξε είδος ελέγχου.';
+  }
+  if (!UNIT_STATUSES.some((s) => s.code === draft.statusAfter)) {
+    return 'Διάλεξε κατάσταση μετά.';
+  }
+  const index = draft.damages.findIndex((d) => !d.description?.trim());
+  if (index >= 0) {
+    return 'Η ζημιά ' + (index + 1) + ' δεν έχει περιγραφή.';
+  }
+  return null;
+}
+
+/** Ο έλεγχος όπως πάει στο laptop (μέσα στην ενέργεια INSPECTION). */
+export function inspectionPayload(draft) {
+  const photo = (p) => ({ fileName: p.fileName, contentType: p.contentType, data: p.data });
+  return {
+    type: draft.type,
+    clean: Boolean(draft.clean),
+    statusAfter: draft.statusAfter,
+    customerName: draft.customerName?.trim() || null,
+    notes: draft.notes?.trim() || null,
+    damages: draft.damages.map((d) => ({
+      description: d.description.trim(),
+      position: d.position?.trim() || null,
+      photos: d.photos.map(photo),
+    })),
+    photos: draft.photos.map(photo),
+  };
+}
+
+/** «Επιστροφή από πελάτη · 1 ζημιά · 3 φωτογραφίες» */
+export function inspectionSummary(inspection) {
+  const type = INSPECTION_TYPES.find((t) => t.code === inspection?.type)?.label ?? 'Έλεγχος';
+  const damages = inspection?.damages?.length ?? 0;
+  const photos = (inspection?.photos?.length ?? 0)
+    + (inspection?.damages ?? []).reduce((sum, d) => sum + (d.photos?.length ?? 0), 0);
+  return type + ' · ' + damages + (damages === 1 ? ' ζημιά' : ' ζημιές')
+    + ' · ' + photos + (photos === 1 ? ' φωτογραφία' : ' φωτογραφίες');
 }

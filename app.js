@@ -7,6 +7,7 @@
 //    #/            λίστα μονάδων
 //    #/unit/42     μία μονάδα: φωτογραφίες, εξοπλισμός, σημείωση
 //    #/new         νέα μονάδα (είναι στην αυλή αλλά όχι στη λίστα)
+//    #/check/42    έλεγχος (handover) με ζημιές και φωτογραφίες
 //    #/export      εξαγωγή προς το laptop
 //    #/package     φόρτωση πακέτου, ρυθμίσεις
 //
@@ -17,12 +18,13 @@
 
 import * as db from './db.js';
 import {
-  allUnits, buildExport, countByKind, countEach, escapeHtml as h, exportFileName, fitWithin, installedNow, matchKey,
-  missingNow, newId, newLocalUnitId, newUnitCheck, oldestPendingHours, pendingFor, resolveSerial, searchUnits,
-  shortDateTime, suggestions, validatePackage,
+  allUnits, buildExport, countBy, countByKind, countEach, escapeHtml as h, exportFileName, fitWithin, INSPECTION_TYPES,
+  inspectionPayload, inspectionProblem, inspectionSummary, installedNow, matchKey, missingNow, newId,
+  newInspectionDraft, newLocalUnitId, newUnitCheck, oldestPendingHours, openChecks, pendingFor, resolveSerial, searchUnits,
+  shortDateTime, suggestedStatus, suggestions, UNIT_STATUSES, validatePackage,
 } from './logic.js';
 
-const APP_VERSION = '0.8.2';
+const APP_VERSION = '0.15.0';
 const PHOTO_MAX_SIDE = 1600;   // pixels: αρκετό για να διαβάζεται μια ετικέτα
 const PHOTO_QUALITY = 0.8;     // JPEG: ~300-500 KB ανά φωτογραφία
 const LIST_LIMIT = 150;        // πόσες μονάδες δείχνουμε μαζί (για ταχύτητα)
@@ -30,9 +32,10 @@ const LIST_LIMIT = 150;        // πόσες μονάδες δείχνουμε �
 const state = {
   pkg: null,
   actions: [],
-  filter: { query: '', facilityId: null, onlyMissing: false },
+  filter: { query: '', facilityId: null, onlyMissing: false, unitType: null, sizeType: null, onlyChecks: false },
   newUnitCode: '',          // ό,τι είχες γράψει στην αναζήτηση, για τη «Νέα μονάδα»
   lastFacilityId: null,     // το depot της τελευταίας νέας μονάδας
+  check: null,              // ο έλεγχος που γράφεις τώρα (σώζεται και στο κινητό, μήπως κλείσει η εφαρμογή)
   persisted: null,
   busy: false,
 };
@@ -46,6 +49,7 @@ async function start() {
   try {
     state.pkg = (await db.getMeta('package')) ?? null;
     state.actions = await db.allActions();
+    state.check = (await db.getMeta('checkDraft')) ?? null;
   } catch (error) {
     app.innerHTML = '<div class="alert alert-danger">Δεν ανοίγει η αποθήκευση του κινητού: '
       + h(error?.message) + '</div>';
@@ -105,6 +109,8 @@ function render() {
     renderUnitPage(Number(id));
   } else if (page === 'new') {
     renderNewUnitPage();
+  } else if (page === 'check') {
+    renderCheckPage(Number(id));
   } else if (page === 'export') {
     renderExportPage();
   } else if (page === 'package') {
@@ -116,7 +122,7 @@ function render() {
 }
 
 function updateTabs(page) {
-  const current = page === 'unit' || page === 'new' ? 'units' : page;
+  const current = ['unit', 'new', 'check'].includes(page) ? 'units' : page;
   for (const tab of document.querySelectorAll('[data-tab]')) {
     tab.classList.toggle('active', tab.dataset.tab === current);
   }
@@ -131,6 +137,16 @@ function updateTabs(page) {
 function renderUnitsPage() {
   const { pkg } = state;
   const missingCount = searchUnits(pkg, state.actions, { onlyMissing: true }).length;
+  const checksCount = searchUnits(pkg, state.actions, { onlyChecks: true }).length;
+  // Φίλτρα «είδος» και «κωδικός τύπου»: μετράνε μέσα στην εγκατάσταση που διάλεξες
+  const inFacility = searchUnits(pkg, state.actions, { facilityId: state.filter.facilityId });
+  const typeCounts = new Map(countBy(inFacility, 'type'));
+  const ofType = state.filter.unitType ? inFacility.filter((u) => u.type === state.filter.unitType) : inFacility;
+  const sizeCounts = countBy(ofType, 'sizeType');
+  if (state.filter.sizeType && !sizeCounts.some(([size]) => size === state.filter.sizeType)) {
+    state.filter.sizeType = null; // π.χ. άλλαξες εγκατάσταση και εκεί δεν υπάρχει
+  }
+  const types = (pkg.unitTypes ?? []).filter((t) => typeCounts.has(t.code));
   app.innerHTML = `
     <header class="bar">
       <h1>Μονάδες</h1>
@@ -146,9 +162,25 @@ function renderUnitsPage() {
         <button type="button" class="chip ${state.filter.facilityId === f.id ? 'active' : ''}"
                 data-facility="${f.id}">${h(f.name)}</button>`).join('')}
     </div>
+    ${types.length > 1 || state.filter.unitType ? `
+    <div class="chips">
+      <button type="button" class="chip ${state.filter.unitType == null ? 'active' : ''}" data-unit-type="">Όλα τα είδη · ${inFacility.length}</button>
+      ${types.map((t) => `
+        <button type="button" class="chip ${state.filter.unitType === t.code ? 'active' : ''}"
+                data-unit-type="${h(t.code)}">${h(t.icon)} ${h(t.plural ?? t.label)} · ${typeCounts.get(t.code)}</button>`).join('')}
+    </div>` : ''}
+    ${sizeCounts.length > 1 || state.filter.sizeType ? `
+    <select id="size-filter" class="select-filter" aria-label="Κωδικός τύπου">
+      <option value="">Όλοι οι κωδικοί τύπου</option>
+      ${sizeCounts.map(([size, n]) => `
+        <option value="${h(size)}" ${state.filter.sizeType === size ? 'selected' : ''}>${h(size)} · ${n}</option>`).join('')}
+    </select>` : ''}
     <div class="chips">
       <button type="button" class="chip chip-warn ${state.filter.onlyMissing ? 'active' : ''}" data-missing>
         ⚠ Λείπει εξοπλισμός (${missingCount})</button>
+      ${checksCount || state.filter.onlyChecks ? `
+      <button type="button" class="chip chip-check ${state.filter.onlyChecks ? 'active' : ''}" data-checks>
+        🔎 Προς έλεγχο (${checksCount})</button>` : ''}
     </div>
     <ul class="list" id="unit-list"></ul>`;
   renderUnitList();
@@ -181,6 +213,7 @@ function renderUnitList() {
         </span>
         <span class="row-badges">
           ${u.isNew ? '<span class="badge badge-info">➕ νέα</span>' : ''}
+          ${openChecks(u, state.actions, state.pkg.generatedAt).length ? '<span class="badge badge-check">🔎 έλεγχος</span>' : ''}
           ${countEach(missing).map(([t, n]) => `<span class="badge badge-warn">${h(label[t] ?? t)}${n > 1 ? ' ×' + n : ''}</span>`).join('')}
           ${pending ? `<span class="badge badge-info">⏳ ${pending}</span>` : ''}
         </span>
@@ -231,6 +264,8 @@ function renderUnitPage(id) {
   const installed = installedNow(unit, state.actions);
   const pending = pendingFor(unit, state.actions);
   const photos = pending.filter((a) => a.kind === 'PHOTO');
+  const checks = openChecks(unit, state.actions, state.pkg.generatedAt);
+  const verified = pending.some((a) => a.kind === 'VERIFY' && !a.exportedAt);
 
   app.innerHTML = `
     <a class="back" href="#/">← Μονάδες</a>
@@ -243,8 +278,30 @@ function renderUnitPage(id) {
         : '<span class="badge badge-ok">✓ Πλήρης εξοπλισμός</span>'}</p>
     </header>
 
+    ${checks.length ? `
+    <section class="card card-check">
+      <h2>🔎 Προς έλεγχο</h2>
+      <ul class="plain">${checks.map((c) => `<li>${h(c)}</li>`).join('')}</ul>
+      <p class="hint">Δες την ετικέτα κάθε κομματιού: 📷 φωτογραφία με λεζάντα (π.χ. «ετικέτα κλιματιστικού»),
+        🔧 τοποθέτηση ό,τι λείπει, και μετά «Διασταυρώθηκε».</p>
+      <label for="verify-note">Τι βρήκες</label>
+      <textarea id="verify-note" rows="2" maxlength="500" placeholder="π.χ. «σωστά: AC-12 και H-3»"></textarea>
+      <button type="button" class="btn btn-primary btn-big" data-action="verify" data-unit="${unit.id}">✓ Διασταυρώθηκε</button>
+    </section>` : verified ? `
+    <section class="card card-check">
+      <h2>🔎 Διασταυρώθηκε</h2>
+      <p class="hint">Κλείνει στο laptop με την Εξαγωγή → Εισαγωγή.</p>
+    </section>` : ''}
+
     <section class="card">
-      <h2>📷 Φωτογραφίες</h2>
+      <h2>📋 Έλεγχος / Ζημιές</h2>
+      <p class="hint">Handover με ζημιές και φωτογραφίες: πάει στο ιστορικό της μονάδας στο laptop.</p>
+      <a class="btn btn-primary btn-big" href="#/check/${unit.id}">${state.check?.unitId === unit.id ? '📋 Συνέχεια ελέγχου' : '📋 Νέος έλεγχος'}</a>
+    </section>
+
+    <section class="card">
+      <h2>📷 Φωτογραφίες μονάδας</h2>
+      <p class="hint">Πώς είναι φτιαγμένη (διάταξη, πόρτα, ετικέτες). Για ζημιές: 📋 Έλεγχος.</p>
       <input id="caption" type="text" maxlength="200" placeholder="Λεζάντα (προαιρετικά), π.χ. «πόρτα»">
       <label class="btn btn-primary btn-big">
         📷 Τράβηξε / διάλεξε
@@ -297,7 +354,9 @@ function pendingLine(action, label) {
   const what = action.kind === 'PHOTO' ? '📷 Φωτογραφία' + (action.caption ? ': ' + action.caption : '')
     : action.kind === 'INSTALL' ? '🔧 ' + (label[action.equipmentType] ?? 'Εξοπλισμός') + ' ' + action.serial
       : action.kind === 'NEW_UNIT' ? '➕ Νέα μονάδα'
-        : '📝 ' + action.text;
+        : action.kind === 'INSPECTION' ? '📋 ' + inspectionSummary(action.inspection)
+          : action.kind === 'VERIFY' ? '🔎 Διασταυρώθηκε' + (action.text ? ': ' + action.text : '')
+            : '📝 ' + action.text;
   const tail = action.exportedAt
     ? '<span class="badge badge-ok">εξήχθη</span>'
     : `<button type="button" class="btn btn-small" data-undo="${h(action.id)}">Αναίρεση</button>`;
@@ -429,20 +488,189 @@ async function createUnit() {
   location.hash = '#/unit/' + localId;
 }
 
+// ================================================================ οθόνη: έλεγχος / ζημιές
+
+function hasContent(draft) {
+  return Boolean(draft && (draft.damages.length || draft.photos.length || draft.notes?.trim() || draft.customerName?.trim()));
+}
+
+function renderCheckPage(id) {
+  const unit = findUnit(id);
+  if (!unit) {
+    app.innerHTML = '<a class="back" href="#/">← Μονάδες</a><div class="alert alert-warn">Η μονάδα δεν βρέθηκε.</div>';
+    return;
+  }
+  if (!state.check || state.check.unitId !== id) {
+    if (hasContent(state.check)
+      && !confirm('Έχεις μισό έλεγχο για τη ' + state.check.unitCode + '. Να σβηστεί για να ξεκινήσεις νέο;')) {
+      location.hash = '#/check/' + state.check.unitId;
+      return;
+    }
+    state.check = newInspectionDraft(unit);
+    persistCheck();
+  }
+  const d = state.check;
+  app.innerHTML = `
+    <a class="back" href="#/unit/${unit.id}">← ${h(unit.code)}</a>
+    <header class="unit-head">
+      <h1>📋 Έλεγχος</h1>
+      <p class="muted">${h(unit.icon)} ${h(unit.code)} · ${h(unit.facility)}</p>
+    </header>
+
+    <section class="card">
+      <label>Είδος</label>
+      <div class="choices">
+        ${INSPECTION_TYPES.map((t) => `
+          <label class="choice"><input type="radio" name="check-type" value="${t.code}" ${d.type === t.code ? 'checked' : ''}>
+            <span>${h(t.label)}</span></label>`).join('')}
+      </div>
+      <label class="choice"><input type="checkbox" id="check-clean" ${d.clean ? 'checked' : ''}><span>🧽 Καθαρή</span></label>
+      <label for="check-status">Κατάσταση μετά</label>
+      <select id="check-status">
+        ${UNIT_STATUSES.map((st) => `<option value="${st.code}" ${d.statusAfter === st.code ? 'selected' : ''}>${h(st.label)}</option>`).join('')}
+      </select>
+      <label for="check-customer">Πελάτης (προαιρετικά)</label>
+      <input id="check-customer" type="text" maxlength="150" value="${h(d.customerName)}">
+    </section>
+
+    <section class="card">
+      <h2>⚠ Ζημιές <span class="count">${d.damages.length}</span></h2>
+      ${d.damages.map((dm, i) => `
+        <div class="damage">
+          <div class="damage-head">
+            <strong>Ζημιά ${i + 1}</strong>
+            <button type="button" class="btn btn-small" data-remove-damage="${i}">Σβήσιμο</button>
+          </div>
+          <textarea rows="2" maxlength="500" data-damage="${i}" data-field="description"
+                    placeholder="Τι ζημιά είναι (π.χ. σπασμένο τζάμι)">${h(dm.description)}</textarea>
+          <input type="text" maxlength="100" data-damage="${i}" data-field="position"
+                 placeholder="Θέση (π.χ. πόρτα αριστερά)" value="${h(dm.position)}">
+          ${checkThumbs(dm.photos, 'd' + i)}
+          <label class="btn btn-big">📷 Φωτογραφία ζημιάς
+            <input class="visually-hidden" type="file" accept="image/*" multiple data-damage-photos="${i}"></label>
+        </div>`).join('')}
+      <button type="button" class="btn btn-big btn-new" data-action="add-damage">+ Ζημιά</button>
+    </section>
+
+    <section class="card">
+      <h2>📷 Γενικές φωτογραφίες <span class="count">${d.photos.length}</span></h2>
+      ${checkThumbs(d.photos, 'g')}
+      <label class="btn btn-primary btn-big">📷 Τράβηξε / διάλεξε
+        <input class="visually-hidden" type="file" accept="image/*" multiple id="check-photos"></label>
+    </section>
+
+    <section class="card">
+      <h2>📝 Σημειώσεις</h2>
+      <textarea id="check-notes" rows="3" maxlength="2000" placeholder="π.χ. γύρισε χωρίς κλειδί">${h(d.notes)}</textarea>
+    </section>
+
+    <button type="button" class="btn btn-primary btn-big" data-action="save-check">✓ Αποθήκευση ελέγχου</button>
+    <button type="button" class="btn btn-big" data-action="discard-check">Ακύρωση ελέγχου</button>`;
+}
+
+function checkThumbs(photos, key) {
+  if (!photos.length) {
+    return '';
+  }
+  return `<div class="thumbs">${photos.map((p, j) => `
+    <figure class="thumb">
+      <img src="${h(p.data)}" alt="φωτογραφία ${j + 1}">
+      <button type="button" class="thumb-remove" data-remove-photo="${key}:${j}" aria-label="Σβήσιμο">×</button>
+    </figure>`).join('')}</div>`;
+}
+
+/** Ο έλεγχος σώζεται στο κινητό: αν το iOS κλείσει την εφαρμογή όσο είσαι στην κάμερα, δεν χάνεται. */
+async function persistCheck() {
+  try {
+    await db.setMeta('checkDraft', state.check);
+  } catch {
+    toast('⚠ Ο έλεγχος δεν σώθηκε προσωρινά (γέμισε ο χώρος;).', 5000);
+  }
+}
+
+let persistTimer = null;
+
+function persistCheckSoon() {
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(persistCheck, 600);
+}
+
+/** Όσο δεν έχεις διαλέξει μόνος σου κατάσταση, την προτείνει η εφαρμογή. */
+function refreshSuggestedStatus() {
+  if (!state.check.statusTouched) {
+    state.check.statusAfter = suggestedStatus(state.check);
+  }
+}
+
+async function addCheckPhotos(files, damageIndex) {
+  const target = damageIndex == null ? state.check.photos : state.check.damages[damageIndex]?.photos;
+  if (!target) {
+    return;
+  }
+  for (const [index, file] of [...files].entries()) {
+    toast('Επεξεργασία ' + (index + 1) + '/' + files.length + '…', 60_000);
+    target.push({
+      fileName: (file.name || 'photo').replace(/\.[^.]*$/, '') + '.jpg',
+      contentType: 'image/jpeg',
+      data: await shrinkPhoto(file),
+    });
+  }
+  await persistCheck();
+  toast('📷 Προστέθηκαν ' + files.length + '.');
+  renderCheckPage(state.check.unitId);
+}
+
+async function saveCheck() {
+  const draft = state.check;
+  const unit = draft && findUnit(draft.unitId);
+  if (!unit) {
+    return;
+  }
+  const problem = inspectionProblem(draft);
+  if (problem) {
+    toast('⚠ ' + problem, 5000);
+    return;
+  }
+  await addAction(unit, { kind: 'INSPECTION', inspection: inspectionPayload(draft) });
+  state.check = null;
+  await db.setMeta('checkDraft', null);
+  toast('📋 Ο έλεγχος σώθηκε. Θα γίνει handover στο laptop με την Εισαγωγή.');
+  location.hash = '#/unit/' + unit.id;
+}
+
+async function discardCheck() {
+  const unitId = state.check?.unitId;
+  if (hasContent(state.check) && !confirm('Να σβηστεί αυτός ο έλεγχος; Οι φωτογραφίες του θα χαθούν.')) {
+    return;
+  }
+  state.check = null;
+  await db.setMeta('checkDraft', null);
+  location.hash = unitId != null ? '#/unit/' + unitId : '#/';
+}
+
+/** Περίπου πόσα bytes θα πιάσει η ενέργεια στο αρχείο εξαγωγής. */
+function actionSize(action) {
+  const inspection = action.inspection;
+  const photos = inspection
+    ? [...(inspection.photos ?? []), ...(inspection.damages ?? []).flatMap((d) => d.photos ?? [])]
+    : [];
+  return 300 + (action.data?.length ?? 0) + photos.reduce((sum, p) => sum + (p.data?.length ?? 0), 0);
+}
+
 // ================================================================ οθόνη: εξαγωγή
 
 function renderExportPage() {
   const waiting = state.actions.filter((a) => !a.exportedAt);
   const exported = state.actions.filter((a) => a.exportedAt);
   const counts = countByKind(waiting);
-  const bytes = state.actions.reduce((sum, a) => sum + (a.data?.length ?? 0) + 300, 0);
+  const bytes = state.actions.reduce((sum, a) => sum + actionSize(a), 0);
   const size = bytes < 1_048_576 ? Math.ceil(bytes / 1024) + ' KB' : (bytes / 1_048_576).toFixed(1) + ' MB';
 
   app.innerHTML = `
     <header class="bar"><h1>Εξαγωγή</h1></header>
     <section class="card">
       <p class="big">${waiting.length} νέες ενέργειες</p>
-      <p class="muted">${counts.NEW_UNIT ? '➕ ' + counts.NEW_UNIT + ' · ' : ''}📷 ${counts.PHOTO} · 🔧 ${counts.INSTALL} · 📝 ${counts.NOTE}
+      <p class="muted">${counts.VERIFY ? '🔎 ' + counts.VERIFY + ' · ' : ''}${counts.NEW_UNIT ? '➕ ' + counts.NEW_UNIT + ' · ' : ''}${counts.INSPECTION ? '📋 ' + counts.INSPECTION + ' · ' : ''}📷 ${counts.PHOTO} · 🔧 ${counts.INSTALL} · 📝 ${counts.NOTE}
         ${exported.length ? ` · και ${exported.length} που έχουν ήδη εξαχθεί` : ''}</p>
       <button type="button" class="btn btn-primary btn-big" data-action="export" ${state.actions.length ? '' : 'disabled'}>
         📤 Εξαγωγή αρχείου (${size})</button>
@@ -553,6 +781,15 @@ async function saveNote(unitId) {
   }
   await addAction(unit, { kind: 'NOTE', text });
   toast('📝 Σώθηκε.');
+  render(); // όλη η οθόνη + ο μετρητής στην καρτέλα «Εξαγωγή»
+}
+
+/** v0.15: «✓ Διασταυρώθηκε»: είδες τη μονάδα. Στο laptop κλείνει τους 🔎 ελέγχους της. */
+async function verifyUnit(unitId) {
+  const unit = findUnit(unitId);
+  const text = document.getElementById('verify-note')?.value.trim() ?? '';
+  await addAction(unit, { kind: 'VERIFY', text: text || null });
+  toast('🔎 Διασταυρώθηκε. Θα κλείσει στο laptop με την Εξαγωγή.');
   render(); // όλη η οθόνη + ο μετρητής στην καρτέλα «Εξαγωγή»
 }
 
@@ -709,8 +946,15 @@ function onClick(event) {
   if ('facility' in target.dataset) {
     state.filter.facilityId = target.dataset.facility === '' ? null : Number(target.dataset.facility);
     renderUnitsPage();
+  } else if ('unitType' in target.dataset) {
+    state.filter.unitType = target.dataset.unitType === '' ? null : target.dataset.unitType;
+    state.filter.sizeType = null; // άλλο είδος, άλλοι κωδικοί τύπου
+    renderUnitsPage();
   } else if ('missing' in target.dataset) {
     state.filter.onlyMissing = !state.filter.onlyMissing;
+    renderUnitsPage();
+  } else if ('checks' in target.dataset) {
+    state.filter.onlyChecks = !state.filter.onlyChecks;
     renderUnitsPage();
   } else if (target.dataset.suggest) {
     const input = document.getElementById('serial');
@@ -724,11 +968,38 @@ function onClick(event) {
     guard(() => installAsTyped(unitId));
   } else if (target.dataset.action === 'save-note') {
     guard(() => saveNote(unitId));
+  } else if (target.dataset.action === 'verify') {
+    guard(() => verifyUnit(unitId));
   } else if (target.dataset.action === 'new-unit') {
     state.newUnitCode = state.filter.query;
     location.hash = '#/new';
   } else if (target.dataset.action === 'create-unit') {
     guard(createUnit);
+  } else if (target.dataset.action === 'add-damage') {
+    state.check.damages.push({ description: '', position: '', photos: [] });
+    refreshSuggestedStatus();
+    persistCheck();
+    renderCheckPage(state.check.unitId);
+    document.querySelector(`textarea[data-damage="${state.check.damages.length - 1}"]`)?.focus();
+  } else if (target.dataset.removeDamage != null) {
+    const index = Number(target.dataset.removeDamage);
+    if (state.check.damages[index]?.photos.length && !confirm('Να σβηστεί η ζημιά ' + (index + 1) + ' με τις φωτογραφίες της;')) {
+      return;
+    }
+    state.check.damages.splice(index, 1);
+    refreshSuggestedStatus();
+    persistCheck();
+    renderCheckPage(state.check.unitId);
+  } else if (target.dataset.removePhoto) {
+    const [key, j] = target.dataset.removePhoto.split(':');
+    const list = key === 'g' ? state.check.photos : state.check.damages[Number(key.slice(1))]?.photos;
+    list?.splice(Number(j), 1);
+    persistCheck();
+    renderCheckPage(state.check.unitId);
+  } else if (target.dataset.action === 'save-check') {
+    guard(saveCheck);
+  } else if (target.dataset.action === 'discard-check') {
+    guard(discardCheck);
   } else if (target.dataset.action === 'export') {
     guard(exportActions);
   } else if (target.dataset.action === 'clear') {
@@ -745,15 +1016,49 @@ function onInput(event) {
   } else if (event.target.id === 'new-code') {
     state.newUnitCode = event.target.value;
     updateNewUnitStatus();
+  } else if (state.check && event.target.dataset.damage != null) {
+    const damage = state.check.damages[Number(event.target.dataset.damage)];
+    if (damage) {
+      damage[event.target.dataset.field] = event.target.value;
+      persistCheckSoon();
+    }
+  } else if (state.check && event.target.id === 'check-customer') {
+    state.check.customerName = event.target.value;
+    persistCheckSoon();
+  } else if (state.check && event.target.id === 'check-notes') {
+    state.check.notes = event.target.value;
+    persistCheckSoon();
   }
 }
 
 function onChange(event) {
   const input = event.target;
-  if (input.id === 'photo-input' && input.files?.length) {
+  if (input.id === 'size-filter') {
+    state.filter.sizeType = input.value === '' ? null : input.value;
+    renderUnitsPage();
+  } else if (input.id === 'photo-input' && input.files?.length) {
     const files = [...input.files];
     input.value = '';
     guard(() => addPhotos(Number(route().id), files));
+  } else if (state.check && input.name === 'check-type') {
+    state.check.type = input.value;
+    refreshSuggestedStatus();
+    persistCheck();
+    renderCheckPage(state.check.unitId);
+  } else if (state.check && input.id === 'check-clean') {
+    state.check.clean = input.checked;
+    refreshSuggestedStatus();
+    persistCheck();
+    renderCheckPage(state.check.unitId);
+  } else if (state.check && input.id === 'check-status') {
+    state.check.statusAfter = input.value;
+    state.check.statusTouched = true;
+    persistCheck();
+  } else if (state.check && (input.id === 'check-photos' || input.dataset.damagePhotos != null) && input.files?.length) {
+    const files = [...input.files];
+    const damageIndex = input.id === 'check-photos' ? null : Number(input.dataset.damagePhotos);
+    input.value = '';
+    guard(() => addCheckPhotos(files, damageIndex));
   } else if (input.id === 'package-input' && input.files?.length) {
     const file = input.files[0];
     input.value = '';
